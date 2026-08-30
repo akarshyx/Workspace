@@ -57,6 +57,7 @@ import requests
 from flask import Flask, request, jsonify
 from styled_buttons import primary_btn, success_btn, danger_btn, StyledInlineKeyboardButton
 import keno_game
+from translations import STRINGS as TRANSLATION_STRINGS, t as translate, set_user_lang
 from telegram import (
     Update, 
     InlineKeyboardButton, 
@@ -102,6 +103,52 @@ USER_COUNT_OFFSET = 4364  # Display shows 4472 (real users + offset)
 
 # Alert shown when a player taps another player's game button
 _NOT_YOUR_BUTTON = "Sorry, but you are not allowed to click other users' buttons."
+
+# Supported language codes are kept in one place so selections can be
+# validated before they are persisted or copied into the translation cache.
+SUPPORTED_LANGUAGE_CODES = frozenset(
+    TRANSLATION_STRINGS.get("lang_select_title", {}).keys()
+) or frozenset({"en"})
+
+
+def _user_language(user_id: str) -> str:
+    """Return and synchronize the selected language for one player."""
+    uid = str(user_id)
+    profile = player_data.get(uid, {}) if isinstance(player_data, dict) else {}
+    code = profile.get("language", "en") if isinstance(profile, dict) else "en"
+    if code not in SUPPORTED_LANGUAGE_CODES:
+        code = "en"
+    set_user_lang(uid, code)
+    return code
+
+
+def _tr(user_id: str, key: str, **kwargs) -> str:
+    """Translate a user-facing string using the persisted player preference."""
+    return translate(str(user_id), key, **kwargs)
+
+
+def _sync_translation_languages() -> None:
+    """Warm the translation cache after loading persisted player data."""
+    if not isinstance(player_data, dict):
+        return
+    for uid in player_data:
+        _user_language(str(uid))
+
+
+def _main_menu_keyboard(user_id: str):
+    """Build the main menu with labels in the player's selected language."""
+    uid = str(user_id)
+    return InlineKeyboardMarkup([
+        [danger_btn(_tr(uid, "btn_stuck_deposits"), callback_data="report_stuck_deposit")],
+        [primary_btn(_tr(uid, "btn_games"), callback_data="games_category_selection")],
+        [
+            success_btn(_tr(uid, "btn_deposit"), callback_data="back_to_deposit",
+                        icon_custom_emoji_id="6305554908753959942"),
+            primary_btn(_tr(uid, "btn_withdraw"), callback_data="crypto_withdrawals"),
+        ],
+        [primary_btn(_tr(uid, "btn_refer"), callback_data="ref_command")],
+        [InlineKeyboardButton(_tr(uid, "btn_settings"), callback_data="settings_menu")],
+    ])
 
 # Registry: {message_id (int): owner_user_id (str)} — persists after active_games entry
 # is removed so post-game "Play Again" / result buttons remain protected.
@@ -5184,6 +5231,7 @@ def load_data():
         user_tip_received = data.get('user_tip_received', {})
         user_client_seeds = data.get('user_client_seeds', {})
         user_transfer_codes = data.get('user_transfer_codes', {})
+        _sync_translation_languages()
         if _EVENTS_OK: events.load_events(data)  # Promotional / event system state
         # Restore pending tips — drop any older than 24 hours
         _tip_ttl = time.time() - 86400
@@ -7631,10 +7679,10 @@ def _main_menu_caption(user_id: str) -> str:
     balance = get_user_balance(uid)
     currency = get_user_currency(uid)
     return (
-        f'{_wallet_emoji()} <b>Balance:</b> '
+        f'{_wallet_emoji()} <b>{_tr(uid, "welcome_balance")}:</b> '
         f'{format_balance_in_currency(balance, currency)}\n\n'
         f'<tg-emoji emoji-id="6136241486854888906">ℹ️</tg-emoji> '
-        f'<b>About Rollers</b>\n'
+        f'<b>{_tr(uid, "welcome_about")}</b>\n'
         f'<a href="https://t.me/RollersCasino">Chat</a> | '
         f'<a href="https://t.me/arshxy">Support</a> | '
         f'<a href="https://t.me/RollersCasinoUpdates">News</a>'
@@ -7705,15 +7753,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             except:
                 pass
 
-    keyboard = [
-        [danger_btn("⚠️ Stuck Deposits", callback_data="report_stuck_deposit")],
-        [primary_btn("🎮 Games", callback_data="games_category_selection")],
-        [success_btn("Deposit", callback_data="back_to_deposit", icon_custom_emoji_id="6305554908753959942"),
-         primary_btn("💸 Withdraw", callback_data="crypto_withdrawals")],
-        [primary_btn("💰 Refer and Earn", callback_data="ref_command")],
-        [InlineKeyboardButton("⚙️ Settings", callback_data="settings_menu")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    reply_markup = _main_menu_keyboard(user_id)
 
     welcome_caption = _main_menu_caption(user_id)
     if os.path.isfile(WELCOME_BANNER_PATH):
@@ -12524,16 +12564,12 @@ async def cryptowithdrawl_command(update: Update, context: ContextTypes.DEFAULT_
 
 async def handle_crypto_deposits_menu(query, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle crypto deposits menu — matches /deposit command interface."""
+    user_id = str(query.from_user.id) if query.from_user else ""
     try:
         await query.answer()
     except Exception:
         pass
-    caption = (
-        "💰 <b>CRYPTOCURRENCY DEPOSITS</b> 💰\n\n"
-        "🪙 <b>No minimum amount</b>\n"
-        "⚡ Deposits are credited as soon as 1 blockchain confirmation is reached.\n\n"
-        "📥 <b>Select cryptocurrency to deposit:</b>"
-    )
+    caption = _tr(user_id, "deposit_title")
     if os.path.isfile(DEPOSIT_ALT_BANNER_PATH):
         try:
             with open(DEPOSIT_ALT_BANNER_PATH, "rb") as photo:
@@ -12565,8 +12601,12 @@ async def handle_crypto_deposits_menu(query, context: ContextTypes.DEFAULT_TYPE)
         except Exception as exc:
             logger.warning("Could not send saved deposit menu banner: %s", exc)
 
-    await query.edit_message_text(
-        text=caption,
+    # The previous screen is normally a QR photo. Telegram cannot edit a
+    # photo into text, so use the shared replacement helper for that case.
+    await _edit_callback_text_or_send(
+        query,
+        context,
+        caption,
         parse_mode=ParseMode.HTML,
         reply_markup=coin_keyboard(),
     )
@@ -21816,6 +21856,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         # and for every other entry point into the deposit section.
         await handle_crypto_deposits_menu(query, context)
         return
+    elif query.data == "crypto_deposits":
+        # Older NOWPayments deposit messages use this plural callback.
+        await handle_crypto_deposits_menu(query, context)
+        return
     elif query.data == "stars_deposit":
         await handle_telegram_stars_menu(query, context)
         return
@@ -27259,15 +27303,7 @@ async def show_main_menu(query, context: ContextTypes.DEFAULT_TYPE) -> None:
     if user_id in active_games:
         del active_games[user_id]
 
-    keyboard = [
-        [danger_btn("⚠️ Stuck Deposits", callback_data="report_stuck_deposit")],
-        [primary_btn("🎮 Games", callback_data="games_category_selection")],
-        [success_btn("Deposit", callback_data="back_to_deposit", icon_custom_emoji_id="6305554908753959942"),
-         primary_btn("💸 Withdraw", callback_data="crypto_withdrawals")],
-        [primary_btn("💰 Refer and Earn", callback_data="ref_command")],
-        [InlineKeyboardButton("⚙️ Settings", callback_data="settings_menu")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
+    reply_markup = _main_menu_keyboard(user_id)
 
     welcome_caption = _main_menu_caption(user_id)
     if os.path.isfile(WELCOME_BANNER_PATH):
@@ -27315,18 +27351,18 @@ async def handle_settings_menu(query, context: ContextTypes.DEFAULT_TYPE) -> Non
     user_id = str(query.from_user.id)
 
     keyboard = [
-        [InlineKeyboardButton("🌐 Language", callback_data="settings_language")],
-        [InlineKeyboardButton("💱 Currency", callback_data="settings_currency")],
-        [InlineKeyboardButton("⭐ Badges", callback_data="profile_badges")],
+        [InlineKeyboardButton(_tr(user_id, "settings_language_btn"), callback_data="settings_language")],
+        [InlineKeyboardButton(_tr(user_id, "settings_currency_btn"), callback_data="settings_currency")],
+        [InlineKeyboardButton(_tr(user_id, "settings_badges_btn"), callback_data="profile_badges")],
         [InlineKeyboardButton("🎡 Lucky Wheel: notifications", callback_data="noop_lw_notif")],
-        [InlineKeyboardButton("⬅️ Back", callback_data="back_to_menu")],
+        [InlineKeyboardButton(_tr(user_id, "settings_back_btn"), callback_data="back_to_menu")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await _edit_callback_text_or_send(
         query,
         context,
-        "⚙️ <b>Settings</b>\n\nChoose an option below:",
+        _tr(user_id, "settings_title"),
         reply_markup=reply_markup,
         parse_mode=ParseMode.HTML,
     )
@@ -27391,7 +27427,7 @@ async def handle_language_menu(query, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     user_id = str(query.from_user.id)
     # Get current language if stored
-    current_lang = player_data.get(user_id, {}).get('language', 'en')
+    current_lang = _user_language(user_id)
 
     LANGUAGES = [
         ("🇬🇧 English",    "en"),
@@ -27420,12 +27456,14 @@ async def handle_language_menu(query, context: ContextTypes.DEFAULT_TYPE) -> Non
     for label, code in LANGUAGES:
         checkmark = " ✅" if code == current_lang else ""
         keyboard.append([InlineKeyboardButton(f"{label}{checkmark}", callback_data=f"set_language_{code}")])
-    keyboard.append([InlineKeyboardButton("⬅️ Back to Settings", callback_data="settings_menu")])
+    keyboard.append([
+        InlineKeyboardButton(_tr(user_id, "lang_back_btn"), callback_data="settings_menu")
+    ])
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     try:
         await query.edit_message_text(
-            "🌐 <b>Select Language</b>\n\nChoose your preferred language:",
+            _tr(user_id, "lang_select_title"),
             reply_markup=reply_markup,
             parse_mode=ParseMode.HTML
         )
@@ -27434,16 +27472,17 @@ async def handle_language_menu(query, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def send_settings_menu_message(chat_id, user_id: str, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Send the settings menu as a NEW message (used from photo messages, which can't be text-edited)."""
+    user_id = str(user_id)
     keyboard = [
-        [InlineKeyboardButton("🌐 Language", callback_data="settings_language")],
-        [InlineKeyboardButton("💱 Currency", callback_data="settings_currency")],
-        [InlineKeyboardButton("⭐ Badges", callback_data="profile_badges")],
+        [InlineKeyboardButton(_tr(user_id, "settings_language_btn"), callback_data="settings_language")],
+        [InlineKeyboardButton(_tr(user_id, "settings_currency_btn"), callback_data="settings_currency")],
+        [InlineKeyboardButton(_tr(user_id, "settings_badges_btn"), callback_data="profile_badges")],
         [InlineKeyboardButton("🎡 Lucky Wheel: notifications", callback_data="noop_lw_notif")],
-        [InlineKeyboardButton("⬅️ Back", callback_data="back_to_menu")],
+        [InlineKeyboardButton(_tr(user_id, "settings_back_btn"), callback_data="back_to_menu")],
     ]
     await context.bot.send_message(
         chat_id=chat_id,
-        text="⚙️ <b>Settings</b>\n\nChoose an option below:",
+        text=_tr(user_id, "settings_title"),
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode=ParseMode.HTML,
     )
@@ -27478,14 +27517,22 @@ async def handle_set_language(query, context: ContextTypes.DEFAULT_TYPE, lang_co
         "pl": "Polski", "uk": "Українська", "nl": "Nederlands", "sv": "Svenska",
     }
 
-    if user_id not in player_data:
+    if lang_code not in SUPPORTED_LANGUAGE_CODES:
+        await query.answer("⚠️ Unsupported language.", show_alert=True)
+        return
+
+    if user_id not in player_data or not isinstance(player_data[user_id], dict):
         player_data[user_id] = {}
     player_data[user_id]['language'] = lang_code
+    # Keep the in-memory translation source and cache synchronized immediately.
+    # Without this, the selection only appeared in saved data and all calls to
+    # translations.t() continued using English until a later reload.
+    set_user_lang(user_id, lang_code)
     save_data()
 
     lang_name = LANG_NAMES.get(lang_code, lang_code)
     try:
-        await query.answer(f"Language set to {lang_name}!")
+        await query.answer(_tr(user_id, "lang_set_confirm", name=lang_name))
     except Exception:
         pass
     # Return to settings menu after language selection
